@@ -1,7 +1,7 @@
 import streamlit as st
 from dotenv import load_dotenv
 import os
-from agent_logic import initialize_agent, run_agent
+from agent_logic import run_agent
 
 # Carica variabili d'ambiente
 load_dotenv()
@@ -18,6 +18,15 @@ with st.sidebar:
         st.error("Manca la GOOGLE_API_KEY nel file .env!")
     
     st.info("Status: Ready to deployments")
+
+    # Uploader per file di input (Excel, PDF, CSV)
+    uploaded_files = st.file_uploader("Carica i file della traccia", accept_multiple_files=True)
+    if uploaded_files:
+        for uploaded_file in uploaded_files:
+            # Salva il file nella cartella corrente così l'agente può leggerlo
+            with open(uploaded_file.name, "wb") as f:
+                f.write(uploaded_file.getbuffer())
+        st.success(f"File caricati e pronti per l'analisi!")
 
 # Area principale
 user_input = st.chat_input("Descrivi l'obiettivo all'agente...")
