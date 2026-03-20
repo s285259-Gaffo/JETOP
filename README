@@ -1,3 +1,7 @@
 QUESTO PER USARE DUE AGENTI IA DIVERSI 
 "Copilot, modifica l'agente per usare una strategia Critic-Refine. 
 Voglio che un modello veloce scriva e uno potente corregga."
+
+
+COME RUNNARE
+python -m streamlit run app.py
