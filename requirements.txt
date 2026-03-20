@@ -1,0 +1,12 @@
+langchain
+langchain-google-genai
+langchain-community
+streamlit
+python-dotenv
+tavily-python
+langgraph
+pandas
+matplotlib
+requests
+beautifulsoup4
+faiss-cpu
