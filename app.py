@@ -7,6 +7,10 @@ from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 import pandas as pd
 import plotly.express as px
+import requests
+import base64
+import urllib.parse
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
 # --- LANGCHAIN & LANGGRAPH IMPORTS ---
 from langgraph.graph import StateGraph, START, END
@@ -88,7 +92,7 @@ class CustomerAnalysis(BaseModel):
 class PrototyperAnalysis(BaseModel):
     nome_prodotto_catchy: str
     slogan: str
-    prompt_per_generatore_immagini: str = Field(description="Prompt iper-dettagliato per DALL-E/Midjourney")
+    prompt_per_generatore_immagini: str = Field(description="Prompt visivo iper-dettagliato IN INGLESE")
     materiali_chiave: List[str]
     colori_hex: List[str]
 
@@ -106,34 +110,70 @@ class InnovationState(TypedDict):
     trend_data: dict
     customer_data: dict
     prototyper_data: dict
+    prototype_image_b64: str # Immagine in Base64
+    prototype_image_error: str # Per salvare l'errore
 
 def get_llm():
     if not os.getenv("GOOGLE_API_KEY"):
         raise ValueError("GOOGLE_API_KEY mancante!")
-    # gemini-2.5-flash è perfetto, veloce e supporta bene la structured output
-    return ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.3)
+    # Utilizziamo gemini-1.5-flash che ha limiti Free Tier molto più alti (1500 RPD) rispetto al 2.5
+    return ChatGoogleGenerativeAI(model="gemini-1.5-flash", temperature=0.3)
 
 
 # ==========================================
-# 3. NODI DEGLI AGENTI (CON STRUCTURED OUTPUT)
+# FUNZIONE HELPER GENERAZIONE IMMAGINI
 # ==========================================
 
+def generate_prototype_image(prompt: str, api_key: str) -> dict:
+    """
+    Usa il modello Gemini abilitato alla generazione di immagini.
+    Restituisce un'immagine in formato Base64.
+    """
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image-preview:generateContent?key={api_key}"
+        
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseModalities": ["IMAGE"]}
+        }
+        
+        response = requests.post(url, json=payload, timeout=30)
+        
+        if not response.ok:
+            return {"error": f"HTTP {response.status_code}: {response.text}"}
+            
+        data = response.json()
+        
+        # Estrazione dell'immagine base64 dalla risposta
+        parts = data.get('candidates', [{}])[0].get('content', {}).get('parts', [])
+        for part in parts:
+            if 'inlineData' in part:
+                return {"image": part['inlineData']['data']}
+                
+        return {"error": "Nessuna immagine trovata nella risposta."}
+    except Exception as e:
+        return {"error": str(e)}
+
+# ==========================================
+# 3. NODI DEGLI AGENTI (CON STRUCTURED OUTPUT E RETRY)
+# ==========================================
+
+# Aggiungiamo il decoratore retry incrementato per tollerare lunghe code API
+@retry(wait=wait_exponential(multiplier=2, min=5, max=60), stop=stop_after_attempt(4))
 def call_agent(prompt: str, idea: str, feedback: str, schema: type[BaseModel]):
     """Funzione helper per chiamare Gemini forzando lo schema Pydantic"""
     llm = get_llm()
-    # IL TRUCCO MAGICO: Costringiamo il modello a usare la classe Pydantic
     structured_llm = llm.with_structured_output(schema)
     
     messages = [
         SystemMessage(content=prompt),
         HumanMessage(content=f"Idea Originale: {idea}\n\nFeedback del Direttore: {feedback}")
     ]
-    # Restituisce direttamente un oggetto Python (es. CFOAnalysis)
     return structured_llm.invoke(messages)
 
-# --- NODO 1: ESECUZIONE PARALLELA (FAN-OUT REALE) ---
+# --- NODO 1: ESECUZIONE PARALLELA ---
 def parallel_analysis_node(state: InnovationState):
-    """Lancia i 4 agenti analitici contemporaneamente usando il multi-threading"""
+    """Lancia gli agenti analitici in parallelo per la massima velocità"""
     idea = state['product_idea']
     feedback = "\n".join(state.get('feedback_history', []))
     
@@ -144,18 +184,26 @@ def parallel_analysis_node(state: InnovationState):
         "customer": "Sei il Cliente Frustrato. Distruggi l'idea trovando difetti e punti di attrito UX."
     }
     
-    # Esecuzione parallela pura per la massima velocità
+    # Funzione sicura che non crasha mai se l'API si rifiuta di rispondere
+    def safe_invoke(prompt_text, schema_type, agent_name):
+        try:
+            print(f"Avvio {agent_name}...")
+            return call_agent(prompt_text, idea, feedback, schema_type).model_dump()
+        except Exception as e:
+            print(f"Errore Agente {agent_name}: {e}")
+            return {} # Fallback vuoto in caso di fallimento totale
+            
+    # Esecuzione PARALLELA reale con ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=4) as executor:
-        f_cfo = executor.submit(call_agent, prompts["cfo"], idea, feedback, CFOAnalysis)
-        f_cto = executor.submit(call_agent, prompts["cto"], idea, feedback, CTOAnalysis)
-        f_trend = executor.submit(call_agent, prompts["trend"], idea, feedback, TrendAnalysis)
-        f_cust = executor.submit(call_agent, prompts["customer"], idea, feedback, CustomerAnalysis)
+        f_cfo = executor.submit(safe_invoke, prompts["cfo"], CFOAnalysis, "CFO")
+        f_cto = executor.submit(safe_invoke, prompts["cto"], CTOAnalysis, "CTO")
+        f_trend = executor.submit(safe_invoke, prompts["trend"], TrendAnalysis, "Trend Seeker")
+        f_cust = executor.submit(safe_invoke, prompts["customer"], CustomerAnalysis, "Customer")
         
-        # Recuperiamo i risultati (oggetti Pydantic convertiti in dizionari per lo state)
-        cfo_res = f_cfo.result().model_dump()
-        cto_res = f_cto.result().model_dump()
-        trend_res = f_trend.result().model_dump()
-        cust_res = f_cust.result().model_dump()
+        cfo_res = f_cfo.result()
+        cto_res = f_cto.result()
+        trend_res = f_trend.result()
+        cust_res = f_cust.result()
         
     return {
         "cfo_data": cfo_res,
@@ -164,29 +212,60 @@ def parallel_analysis_node(state: InnovationState):
         "customer_data": cust_res
     }
 
-# --- NODO 2: PROTOTYPER (SINTESI) ---
+# --- NODO 2: PROTOTYPER (SINTESI & IMMAGINE) ---
 def prototyper_node(state: InnovationState):
-    """Il Prototipatore legge i dati dei 4 agenti e crea il design finale"""
+    """Il Prototipatore legge i dati dei 4 agenti, crea il design finale e genera l'immagine"""
     llm = get_llm()
     structured_llm = llm.with_structured_output(PrototyperAnalysis)
     
-    prompt = "Sei il Lead Product Designer. Usa le analisi degli altri dipartimenti per definire un prodotto coerente, innovativo e risolvere i problemi sollevati dal cliente e dal CTO."
+    prompt = "Sei il Lead Product Designer. Usa le analisi degli altri dipartimenti per definire un prodotto coerente, innovativo e risolvere i problemi sollevati dal cliente e dal CTO. Il 'prompt_per_generatore_immagini' DEVE essere in inglese descrittivo."
     
     context = f"""
     Idea Base: {state['product_idea']}
     Feedback Direttore: {state.get('feedback_history', [])}
-    Dati CFO: {state['cfo_data']}
-    Dati CTO: {state['cto_data']}
-    Dati Trend: {state['trend_data']}
-    Critiche UX: {state['customer_data']}
+    Dati CFO: {state.get('cfo_data', {})}
+    Dati CTO: {state.get('cto_data', {})}
+    Dati Trend: {state.get('trend_data', {})}
+    Critiche UX: {state.get('customer_data', {})}
     """
     
-    res = structured_llm.invoke([
-        SystemMessage(content=prompt),
-        HumanMessage(content=context)
-    ])
+    # 1. Genera specifiche strutturate in modo sicuro
+    try:
+        res = structured_llm.invoke([
+            SystemMessage(content=prompt),
+            HumanMessage(content=context)
+        ])
+        res_dict = res.model_dump()
+    except Exception as e:
+        res_dict = {
+            "nome_prodotto_catchy": "Errore Generazione Prototipo",
+            "slogan": "Sovraccarico API. Riprovare.",
+            "prompt_per_generatore_immagini": "",
+            "materiali_chiave": [],
+            "colori_hex": []
+        }
     
-    return {"prototyper_data": res.model_dump()}
+    # 2. Chiama l'API per ottenere l'immagine vera
+    api_key = os.getenv("GOOGLE_API_KEY")
+    image_b64 = None
+    image_error = None
+    
+    if api_key and res_dict.get('prompt_per_generatore_immagini'):
+        image_prompt = res_dict.get('prompt_per_generatore_immagini', '')
+        img_result = generate_prototype_image(image_prompt, api_key)
+        
+        if "image" in img_result:
+            image_b64 = img_result["image"]
+        else:
+            image_error = img_result.get("error", "Errore Sconosciuto API Immagine")
+    else:
+        image_error = "API Key o Prompt mancante."
+    
+    return {
+        "prototyper_data": res_dict,
+        "prototype_image_b64": image_b64,
+        "prototype_image_error": image_error
+    }
 
 
 # ==========================================
@@ -196,7 +275,6 @@ def prototyper_node(state: InnovationState):
 def build_innovation_graph():
     workflow = StateGraph(InnovationState)
     
-    # Solo 2 step, ma potentissimi (Analisi parallela -> Prototipazione)
     workflow.add_node("parallel_analysis", parallel_analysis_node)
     workflow.add_node("prototyper", prototyper_node)
     
@@ -229,7 +307,7 @@ with st.sidebar:
     if not api_key:
         api_key = st.text_input("Inserisci GOOGLE_API_KEY", type="password")
         if api_key: os.environ["GOOGLE_API_KEY"] = api_key
-    st.caption("Architettura: LangGraph + Pydantic + Concurrent Futures")
+    st.caption("Architettura: LangGraph + Pydantic + Gemini 1.5 Flash (Esecuzione Parallela)")
 
 st.title("🚀 Omni-Agent Innovation Board")
 
@@ -245,9 +323,13 @@ if st.button("LANCIA WAR ROOM", type="primary"):
     if not os.getenv("GOOGLE_API_KEY"):
         st.error("Inserisci la API Key prima!")
     else:
-        with st.spinner("🚀 Esecuzione Parallela degli Agenti (Attendere ~5 secondi)..."):
+        # Messaggio aggiornato per riflettere la natura parallela
+        with st.spinner("🚀 Esecuzione Parallela & Creazione Immagine (La rete neurale sta lavorando)..."):
             inputs = {"product_idea": product_idea, "feedback_history": []}
-            st.session_state.results = st.session_state.graph.invoke(inputs)
+            try:
+                st.session_state.results = st.session_state.graph.invoke(inputs)
+            except Exception as e:
+                st.error(f"Errore irreversibile durante l'esecuzione: {e}")
 
 # Mostra i Risultati
 if st.session_state.results:
@@ -261,69 +343,68 @@ if st.session_state.results:
     with col1:
         st.markdown('<div class="metric-box">', unsafe_allow_html=True)
         st.markdown('<div class="title-agent">🌐 Trend Seeker (Mercato)</div>', unsafe_allow_html=True)
-        t_data = res['trend_data']
-        st.progress(t_data['livello_hype_globale_1_10'] / 10, text=f"Hype: {t_data['livello_hype_globale_1_10']}/10")
-        st.markdown(f"**Target:** {t_data['target_primario']}")
-        st.markdown(f"**Oceano Blu:** *{t_data['spazio_vuoto_sul_mercato']}*")
-        with st.expander("Vedi Competitor"):
-            for c in t_data['competitor_principali']:
-                st.write(f"- **{c['nome_brand']}** (€{c['prezzo_medio_eur']}): {c['punto_debole_recensioni']}")
+        t_data = res.get('trend_data', {})
+        if t_data:
+            st.progress(t_data['livello_hype_globale_1_10'] / 10, text=f"Hype: {t_data['livello_hype_globale_1_10']}/10")
+            st.markdown(f"**Target:** {t_data['target_primario']}")
+            st.markdown(f"**Oceano Blu:** *{t_data['spazio_vuoto_sul_mercato']}*")
+            with st.expander("Vedi Competitor"):
+                for c in t_data['competitor_principali']:
+                    st.write(f"- **{c['nome_brand']}** (€{c['prezzo_medio_eur']}): {c['punto_debole_recensioni']}")
+        else:
+            st.warning("⚠️ Agente offline (Rate Limit API di Google). L'agente non ha potuto completare l'analisi in tempo.")
         st.markdown('</div>', unsafe_allow_html=True)
 
     # --- CFO ---
     with col2:
         st.markdown('<div class="metric-box">', unsafe_allow_html=True)
         st.markdown('<div class="title-agent">💰 CFO (Finanza)</div>', unsafe_allow_html=True)
-        c_data = res['cfo_data']
-        
-        m1, m2, m3 = st.columns(3)
-        m1.metric("COGS", f"€ {c_data['economia_unitaria_cogs']['cogs_totale_eur']}")
-        m2.metric("Prezzo B2C", f"€ {c_data['prezzo_vendita_consigliato_eur']}")
-        m3.metric("Margine", f"{c_data['margine_lordo_percentuale']}%")
-        
-        st.caption(f"🎯 **Obiettivo Break-Even:** {c_data['unita_per_break_even']} unità vendute")
-        
-        # 1. Formattazione condizionale dello Status (Semaforo)
-        stato = c_data['verdetto_cfo']['stato'].upper()
-        motivazione = c_data['verdetto_cfo']['motivazione_principale']
-        
-        if "APPROVATO" in stato:
-            st.success(f"**{stato}**: {motivazione}")
-        elif "BOCCIATO" in stato:
-            st.error(f"**{stato}**: {motivazione}")
-        else:
-            st.warning(f"**{stato}**: {motivazione}")
+        c_data = res.get('cfo_data', {})
+        if c_data:
+            m1, m2, m3 = st.columns(3)
+            m1.metric("COGS", f"€ {c_data['economia_unitaria_cogs']['cogs_totale_eur']}")
+            m2.metric("Prezzo B2C", f"€ {c_data['prezzo_vendita_consigliato_eur']}")
+            m3.metric("Margine", f"{c_data['margine_lordo_percentuale']}%")
             
-        # 2. Grafico a ciambella (Donut Chart) per la scomposizione dei costi
-        cogs_breakdown = {
-            "Voce di Costo": ["Materiali", "Manodopera", "Packaging", "Logistica & Dazi"],
-            "Valore (€)": [
-                c_data['economia_unitaria_cogs']['costo_materiali_eur'],
-                c_data['economia_unitaria_cogs']['costo_manodopera_eur'],
-                c_data['economia_unitaria_cogs']['costo_packaging_eur'],
-                c_data['economia_unitaria_cogs']['costo_logistica_e_dazi_eur']
-            ]
-        }
-        df_cogs = pd.DataFrame(cogs_breakdown)
-        
-        fig = px.pie(
-            df_cogs, 
-            values='Valore (€)', 
-            names='Voce di Costo', 
-            hole=0.55, # Crea l'effetto ciambella
-            color_discrete_sequence=px.colors.sequential.Teal
-        )
-        # Rimuoviamo i margini superflui per farlo stare bene nella card
-        fig.update_layout(
-            margin=dict(t=20, b=20, l=10, r=10), 
-            height=240,
-            showlegend=True,
-            legend=dict(orientation="v", yanchor="middle", y=0.5, xanchor="left", x=1.0)
-        )
-        st.plotly_chart(fig, use_container_width=True)
-        
-        with st.expander("Leve Negoziali (Come migliorare i margini)"):
-            for l in c_data['leve_negoziali']: st.write(f"💡 {l}")
+            st.caption(f"🎯 **Obiettivo Break-Even:** {c_data['unita_per_break_even']} unità vendute")
+            
+            # Formattazione condizionale dello Status (Semaforo)
+            stato = c_data['verdetto_cfo']['stato'].upper()
+            motivazione = c_data['verdetto_cfo']['motivazione_principale']
+            
+            if "APPROVATO" in stato:
+                st.success(f"**{stato}**: {motivazione}")
+            elif "BOCCIATO" in stato:
+                st.error(f"**{stato}**: {motivazione}")
+            else:
+                st.warning(f"**{stato}**: {motivazione}")
+                
+            # Grafico a ciambella (Donut Chart) per la scomposizione dei costi
+            cogs_breakdown = {
+                "Voce di Costo": ["Materiali", "Manodopera", "Packaging", "Logistica & Dazi"],
+                "Valore (€)": [
+                    c_data['economia_unitaria_cogs']['costo_materiali_eur'],
+                    c_data['economia_unitaria_cogs']['costo_manodopera_eur'],
+                    c_data['economia_unitaria_cogs']['costo_packaging_eur'],
+                    c_data['economia_unitaria_cogs']['costo_logistica_e_dazi_eur']
+                ]
+            }
+            df_cogs = pd.DataFrame(cogs_breakdown)
+            
+            fig = px.pie(
+                df_cogs, 
+                values='Valore (€)', 
+                names='Voce di Costo', 
+                hole=0.55,
+                color_discrete_sequence=px.colors.sequential.Teal
+            )
+            fig.update_layout(margin=dict(t=20, b=20, l=10, r=10), height=240, showlegend=True, legend=dict(orientation="v", yanchor="middle", y=0.5, xanchor="left", x=1.0))
+            st.plotly_chart(fig, use_container_width=True)
+            
+            with st.expander("Leve Negoziali (Come migliorare i margini)"):
+                for l in c_data['leve_negoziali']: st.write(f"💡 {l}")
+        else:
+            st.warning("⚠️ Agente offline (Rate Limit API di Google). L'agente non ha potuto completare l'analisi in tempo.")
         st.markdown('</div>', unsafe_allow_html=True)
 
     st.write("") # Spazio
@@ -334,43 +415,65 @@ if st.session_state.results:
     with col3:
         st.markdown('<div class="metric-box">', unsafe_allow_html=True)
         st.markdown('<div class="title-agent">⚙️ CTO (Ingegneria)</div>', unsafe_allow_html=True)
-        cto_data = res['cto_data']
-        st.markdown(f"**Fattibilità:** {cto_data['valutazione_ingegneristica']['livello_fattibilita_1_10']}/10")
-        st.markdown(f"**Tempo stimato:** {cto_data['settimane_sviluppo_stimate']} settimane")
-        st.markdown(f"<span class='red-text'>**Trade-Off Richiesto:** {cto_data['trade_off_richiesto_all_umano']}</span>", unsafe_allow_html=True)
-        with st.expander("Colli di bottiglia"):
-            for b in cto_data['colli_di_bottiglia_tecnici']: st.write(f"⚠️ {b}")
+        cto_data = res.get('cto_data', {})
+        if cto_data:
+            st.markdown(f"**Fattibilità:** {cto_data['valutazione_ingegneristica']['livello_fattibilita_1_10']}/10")
+            st.markdown(f"**Tempo stimato:** {cto_data['settimane_sviluppo_stimate']} settimane")
+            st.markdown(f"<span class='red-text'>**Trade-Off Richiesto:** {cto_data['trade_off_richiesto_all_umano']}</span>", unsafe_allow_html=True)
+            with st.expander("Colli di bottiglia"):
+                for b in cto_data['colli_di_bottiglia_tecnici']: st.write(f"⚠️ {b}")
+        else:
+            st.warning("⚠️ Agente offline (Rate Limit API di Google). L'agente non ha potuto completare l'analisi in tempo.")
         st.markdown('</div>', unsafe_allow_html=True)
 
     # --- CUSTOMER ---
     with col4:
         st.markdown('<div class="metric-box">', unsafe_allow_html=True)
         st.markdown('<div class="title-agent">🤬 Cliente Frustrato (UX)</div>', unsafe_allow_html=True)
-        cust_data = res['customer_data']
-        st.markdown(f"**Voto UX:** {cust_data['punteggio_ux_1_10']}/10")
-        st.error(f"⭐☆☆☆☆ \"{cust_data['recensione_simulata_1_stella']}\"")
-        st.markdown(f"**Richiesta Brutale:** *{cust_data['richiesta_brutale_al_team']}*")
+        cust_data = res.get('customer_data', {})
+        if cust_data:
+            st.markdown(f"**Voto UX:** {cust_data['punteggio_ux_1_10']}/10")
+            st.error(f"⭐☆☆☆☆ \"{cust_data['recensione_simulata_1_stella']}\"")
+            st.markdown(f"**Richiesta Brutale:** *{cust_data['richiesta_brutale_al_team']}*")
+        else:
+            st.warning("⚠️ Agente offline (Rate Limit API di Google). L'agente non ha potuto completare l'analisi in tempo.")
         st.markdown('</div>', unsafe_allow_html=True)
 
     # --- PROTOTYPER ---
     st.markdown("---")
     st.markdown("### ✨ Output Prototipatore (Design Finale)")
-    p_data = res['prototyper_data']
+    p_data = res.get('prototyper_data', {})
     
-    st.info(f"**{p_data['nome_prodotto_catchy']}** - *{p_data['slogan']}*")
-    
-    c_img, c_desc = st.columns([1, 2])
-    with c_img:
-        # Mostriamo i colori come blocchetti
-        st.write("**Palette Colori:**")
-        cols = st.columns(len(p_data['colori_hex']))
-        for i, color in enumerate(p_data['colori_hex']):
-            cols[i].markdown(f"<div style='background-color:{color}; width:100%; height:40px; border-radius:5px;'></div>", unsafe_allow_html=True)
-            cols[i].caption(color)
+    if p_data and p_data.get('nome_prodotto_catchy') != "Errore Generazione Prototipo":
+        st.info(f"**{p_data['nome_prodotto_catchy']}** - *{p_data['slogan']}*")
+        
+        c_img, c_desc = st.columns([1, 2])
+        with c_img:
+            # 🖼️ MOSTRA L'IMMAGINE SE DISPONIBILE
+            img_b64 = res.get('prototype_image_b64')
+            img_error = res.get('prototype_image_error')
             
-    with c_desc:
-        st.write("**Materiali Chiave:**", ", ".join(p_data['materiali_chiave']))
-        st.code(p_data['prompt_per_generatore_immagini'], language="text")
+            if img_b64:
+                img_bytes = base64.b64decode(img_b64)
+                st.image(img_bytes, caption="Prototipo generato da AI", use_container_width=True)
+            else:
+                st.warning("Immagine prototipo non generata.")
+                if img_error:
+                    st.error(f"Errore API Immagine:\n\n{img_error}")
+            
+            # Mostriamo i colori come blocchetti sotto l'immagine
+            st.write("**Palette Colori:**")
+            cols = st.columns(len(p_data['colori_hex']))
+            for i, color in enumerate(p_data['colori_hex']):
+                cols[i].markdown(f"<div style='background-color:{color}; width:100%; height:40px; border-radius:5px;'></div>", unsafe_allow_html=True)
+                cols[i].caption(color)
+                
+        with c_desc:
+            st.write("**Materiali Chiave:**", ", ".join(p_data['materiali_chiave']))
+            st.write("**Prompt Generativo utilizzato:**")
+            st.code(p_data['prompt_per_generatore_immagini'], language="text")
+    else:
+         st.warning("⚠️ Il Prototipatore non ha potuto completare l'operazione a causa dell'eccessivo carico API.")
 
     # --- HUMAN IN THE LOOP ---
     st.markdown("---")
@@ -383,5 +486,8 @@ if st.session_state.results:
                 history = res.get('feedback_history', [])
                 history.append(new_feedback)
                 inputs = {"product_idea": product_idea, "feedback_history": history}
-                st.session_state.results = st.session_state.graph.invoke(inputs)
+                try:
+                    st.session_state.results = st.session_state.graph.invoke(inputs)
+                except Exception as e:
+                    st.error(f"Errore irreversibile: {e}")
                 st.rerun()
