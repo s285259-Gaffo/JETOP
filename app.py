@@ -5,6 +5,8 @@ from typing import TypedDict, List, Dict, Any
 from concurrent.futures import ThreadPoolExecutor
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
+import pandas as pd
+import plotly.express as px
 
 # --- LANGCHAIN & LANGGRAPH IMPORTS ---
 from langgraph.graph import StateGraph, START, END
@@ -279,8 +281,48 @@ if st.session_state.results:
         m2.metric("Prezzo B2C", f"€ {c_data['prezzo_vendita_consigliato_eur']}")
         m3.metric("Margine", f"{c_data['margine_lordo_percentuale']}%")
         
-        st.markdown(f"**Status:** {c_data['verdetto_cfo']['stato']} ({c_data['verdetto_cfo']['motivazione_principale']})")
-        with st.expander("Leve Negoziali"):
+        st.caption(f"🎯 **Obiettivo Break-Even:** {c_data['unita_per_break_even']} unità vendute")
+        
+        # 1. Formattazione condizionale dello Status (Semaforo)
+        stato = c_data['verdetto_cfo']['stato'].upper()
+        motivazione = c_data['verdetto_cfo']['motivazione_principale']
+        
+        if "APPROVATO" in stato:
+            st.success(f"**{stato}**: {motivazione}")
+        elif "BOCCIATO" in stato:
+            st.error(f"**{stato}**: {motivazione}")
+        else:
+            st.warning(f"**{stato}**: {motivazione}")
+            
+        # 2. Grafico a ciambella (Donut Chart) per la scomposizione dei costi
+        cogs_breakdown = {
+            "Voce di Costo": ["Materiali", "Manodopera", "Packaging", "Logistica & Dazi"],
+            "Valore (€)": [
+                c_data['economia_unitaria_cogs']['costo_materiali_eur'],
+                c_data['economia_unitaria_cogs']['costo_manodopera_eur'],
+                c_data['economia_unitaria_cogs']['costo_packaging_eur'],
+                c_data['economia_unitaria_cogs']['costo_logistica_e_dazi_eur']
+            ]
+        }
+        df_cogs = pd.DataFrame(cogs_breakdown)
+        
+        fig = px.pie(
+            df_cogs, 
+            values='Valore (€)', 
+            names='Voce di Costo', 
+            hole=0.55, # Crea l'effetto ciambella
+            color_discrete_sequence=px.colors.sequential.Teal
+        )
+        # Rimuoviamo i margini superflui per farlo stare bene nella card
+        fig.update_layout(
+            margin=dict(t=20, b=20, l=10, r=10), 
+            height=240,
+            showlegend=True,
+            legend=dict(orientation="v", yanchor="middle", y=0.5, xanchor="left", x=1.0)
+        )
+        st.plotly_chart(fig, use_container_width=True)
+        
+        with st.expander("Leve Negoziali (Come migliorare i margini)"):
             for l in c_data['leve_negoziali']: st.write(f"💡 {l}")
         st.markdown('</div>', unsafe_allow_html=True)
 
